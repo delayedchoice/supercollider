@@ -1655,6 +1655,41 @@ OSStatus hardwareListenerProc(AudioHardwarePropertyID inPropertyID, void* inClie
 
 OSStatus AddDeviceListeners(AudioDeviceID inDevice, void* inClientData);
 
+// Stop the IO proc registered on `device` from running that device's input streams.
+// A device that has input streams starts them along with its output when an IO proc is started. For a
+// Bluetooth headset such as AirPods that activates the microphone, which makes macOS switch the headset to its
+// low-quality bidirectional profile (and a much lower sample rate). When the input of this device is not wanted,
+// switch its input streams off for our IO proc before the device is started.
+static void DisableInputStreamsForIOProc(AudioDeviceID device, AudioDeviceIOProcID ioProcID, int verbosity) {
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput,
+                                           kAudioObjectPropertyElementMaster };
+    UInt32 size = 0;
+    Boolean settable = false;
+
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &size) != kAudioHardwareNoError
+        || size < sizeof(AudioHardwareIOProcStreamUsage))
+        return;
+    if (AudioObjectIsPropertySettable(device, &address, &settable) != kAudioHardwareNoError || !settable)
+        return;
+
+    std::unique_ptr<char[]> storage(new char[size]);
+    auto* usage = reinterpret_cast<AudioHardwareIOProcStreamUsage*>(storage.get());
+    usage->mIOProc = (void*)ioProcID;
+    if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, usage) != kAudioHardwareNoError)
+        return;
+    if (usage->mNumberStreams == 0)
+        return; // output-only device: nothing to switch off
+
+    for (UInt32 i = 0; i < usage->mNumberStreams; ++i)
+        usage->mStreamIsOn[i] = 0;
+
+    OSStatus err = AudioObjectSetPropertyData(device, &address, 0, nullptr, size, usage);
+    if (err != kAudioHardwareNoError)
+        scprintf("could not disable input streams of the output device %4.4s\n", (char*)&err);
+    else if (verbosity >= 1)
+        scprintf("disabled %u input stream(s) on the output device\n", (unsigned)usage->mNumberStreams);
+}
+
 bool SC_CoreAudioDriver::DriverStart() {
     if (mWorld->mVerbosity >= 1) {
         scprintf("->SC_CoreAudioDriver::DriverStart\n");
@@ -1685,6 +1720,8 @@ bool SC_CoreAudioDriver::DriverStart() {
                 scprintf("AudioDeviceAddIOProc failed %s %d\n", &err, (int)err);
                 return false;
             }
+            // the input comes from mInputDevice, so the output device's own inputs (e.g. AirPods' mic) are never wanted
+            DisableInputStreamsForIOProc(mOutputDevice, mOutputID, mWorld->mVerbosity);
             //		err = AudioDeviceAddIOProc(mInputDevice, appIOProcSeparateIn, (void *) this);		// setup In
             // device with an IO proc
             err = AudioDeviceCreateIOProcID(mInputDevice, appIOProcSeparateIn, (void*)this, &mInputID);
@@ -1759,6 +1796,10 @@ bool SC_CoreAudioDriver::DriverStart() {
                 scprintf("AudioDeviceAddIOProc failed %d\n", (int)err);
                 return false;
             }
+
+            // no input channels requested: don't start the device's input streams (see above)
+            if (mWorld->mNumInputs == 0)
+                DisableInputStreamsForIOProc(mOutputDevice, mOutputID, mWorld->mVerbosity);
 
             if (mWorld->hw->mInputStreamsEnabled) {
                 propertyAddress.mSelector = kAudioDevicePropertyIOProcStreamUsage;
